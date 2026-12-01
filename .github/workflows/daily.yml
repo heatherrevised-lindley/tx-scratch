@@ -28,29 +28,54 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      # scratch.db is committed to the repo, so history survives between runs.
+      # A bad morning at the lottery's end must not take the site down. If the
+      # pull fails, the last stored snapshot still builds and the app shows its
+      # own "days old" warning in the header.
       - name: Pull today's data
+        id: pull
+        continue-on-error: true
         run: python refresh.py
+
+      - name: Flag a failed pull
+        if: steps.pull.outcome != 'success'
+        run: echo "::warning::Data pull failed. Building from the last stored snapshot."
 
       - name: Build the phone app
         run: python build_static.py -o dist --clean
 
-      - name: Commit the updated database
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add scratch.db
-          if git diff --staged --quiet; then
-            echo "No data change today."
-          else
-            git commit -m "Snapshot $(date -u +%Y-%m-%d)"
-            git push
-          fi
-
+      # Publishing happens before the history commit, so a git problem can never
+      # stop the site from updating. This ordering is deliberate.
       - uses: actions/configure-pages@v5
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
+
+      # Saving history is useful but optional, so this step never fails the run.
+      # The diagnostics make the log self-explaining if it does go wrong.
+      - name: Commit the updated database
+        if: steps.pull.outcome == 'success'
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "--- diagnostics ---"
+          ls -l scratch.db || echo "scratch.db is missing"
+          git check-ignore -v scratch.db && echo "PROBLEM: scratch.db is gitignored" || true
+          echo "-------------------"
+
+          git add scratch.db
+          if git diff --staged --quiet; then
+            echo "No data change today."
+            exit 0
+          fi
+
+          git commit -m "Snapshot $(date -u +%Y-%m-%d)"
+
+          # Another commit may have landed on the branch since checkout.
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          git push origin "HEAD:${GITHUB_REF_NAME}"
 
   deploy:
     needs: build
